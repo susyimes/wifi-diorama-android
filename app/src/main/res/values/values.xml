@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">上帝视角</string>
+    <string name="need_wifi">连接 Wi-Fi 后即可在户型上记录信号</string>
+    <string name="reading_count">%1$d 个信号点</string>
+    <string name="est_location">本机估计在%1$s · %2$s</string>
+    <string name="status_detail">%1$s\n\n%2$s%3$s</string>
+    <string name="tile_count">11 × 8 网格  ·  已画 %1$d 格</string>
+    <string name="rename">改名 · %1$s</string>
+    <string name="drawing_tip">滑动涂出「%1$s」，换颜色划分其他房间。</string>
+    <string name="placing_tip">点同一房间内的 %1$s 区域，再点一次旋转。</string>
+    <string name="placing_single">轻点已上色的格子放置%1$s，点已有家具可替换。</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F1F6F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">#087B65</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>
