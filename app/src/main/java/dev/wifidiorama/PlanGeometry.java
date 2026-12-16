@@ -2,9 +2,65 @@ package dev.wifidiorama;
 
 import static dev.wifidiorama.FloorPlan.*;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Turns the painted grid into a low cutaway model. All floor tops are at y=0. */
-final class PlanGeometry {
+public final class PlanGeometry {
     private PlanGeometry() {}
+
+    /** Describes a doorway opening between two adjacent rooms, matching rendered geometry. */
+    public static final class Doorway {
+        public final boolean horizontal;
+        public final float line, from, to, midX, midZ;
+        public final int roomA, roomB;
+
+        Doorway(boolean horizontal, float line, float from, float to, int roomA, int roomB) {
+            this.horizontal = horizontal;
+            this.line = line;
+            this.from = from;
+            this.to = to;
+            float mid = (from + to) * .5f;
+            this.midX = horizontal ? mid : line;
+            this.midZ = horizontal ? line : mid;
+            this.roomA = roomA;
+            this.roomB = roomB;
+        }
+    }
+
+    public static List<Doorway> doorways(FloorPlan plan) {
+        List<Doorway> result = new ArrayList<>();
+        if (!plan.custom()) {
+            // Showroom doorways matching Apartment.java wall gaps and SceneTest assertions.
+            result.add(new Doorway(false, 6f, 1.44f, 2.75f, 1, 2));
+            result.add(new Doorway(false, 6f, 4.69f, 6.0f, 0, 3));
+            result.add(new Doorway(true, 3.6f, 3.82f, 5.85f, 1, 0));
+            result.add(new Doorway(true, 3.6f, 6.19f, 7.70f, 2, 3));
+            return result;
+        }
+        collectDoorways(plan, true, W, D, result);
+        collectDoorways(plan, false, D, W, result);
+        return result;
+    }
+
+    private static void collectDoorways(
+            FloorPlan p, boolean horizontal, int along, int across, List<Doorway> out) {
+        for (int row = 0; row <= across; row++) {
+            int col = 0;
+            while (col < along) {
+                int a = tile(p, horizontal, col, row - 1), b = tile(p, horizontal, col, row);
+                int end = col + 1;
+                while (end < along
+                        && tile(p, horizontal, end, row - 1) == a
+                        && tile(p, horizontal, end, row) == b) end++;
+                if (a >= 0 && b >= 0 && a != b) {
+                    float mid = (col + end) * .5f, halfDoor = Math.min(.43f, (end - col) * .31f);
+                    out.add(new Doorway(horizontal, row, mid - halfDoor, mid + halfDoor, a, b));
+                }
+                col = end;
+            }
+        }
+    }
 
     static void build(FloorPlan plan, Shapes s) {
         // Merge consecutive runs. Empty tiles intentionally have no slab or wall.
@@ -29,6 +85,32 @@ final class PlanGeometry {
             float x = i % W + width(code) * .5f, z = i / W + depth(code) * .5f;
             new ObjectModel(s, x, z, code > TURNED).draw(code > TURNED ? code - TURNED : code);
         }
+        if (plan.hasRouter()) {
+            float rx = plan.routerX(), rz = plan.routerZ();
+            int cx = Math.min(W - 1, Math.max(0, (int) rx));
+            int cz = Math.min(D - 1, Math.max(0, (int) rz));
+            int anchor = plan.anchor(cx + cz * W);
+            float baseY = anchor >= 0 && (plan.item(anchor) == TABLE) ? .75f : .05f;
+            drawRouter(s, rx, baseY, rz);
+        }
+    }
+
+    private static void drawRouter(Shapes s, float rx, float baseY, float rz) {
+        s.shadow(rx, rz, .30f, .22f, .24f);
+        s.roundBox(rx, baseY + .046f, rz, .39f, .09f, .25f, .04f, 0x153C40);
+        s.roundBox(rx, baseY + .09f, rz, .37f, .021f, .23f, .045f, 0xFAFAE9);
+        for (float dir : new float[] {-1, 1}) {
+            s.rod(
+                    rx + dir * .13f,
+                    baseY + .07f,
+                    rz - .09f,
+                    rx + dir * .20f,
+                    baseY + .37f,
+                    rz - .09f,
+                    .021f,
+                    0x224A51);
+        }
+        s.box(rx, baseY + .052f, rz + .126f, .19f, .028f, .01f, 0x55FFBB);
     }
 
     private static void boundaries(
@@ -42,14 +124,45 @@ final class PlanGeometry {
                         && tile(p, horizontal, end, row - 1) == a
                         && tile(p, horizontal, end, row) == b) end++;
                 if (a != b) {
+                    int material = p.wallMaterial(a, b);
+                    int wallColor = wallBodyColor(a >= 0 && b >= 0, material);
+                    int capColor = wallCapColor(material);
+                    float thickness = material == WALL_CONCRETE ? .15f : .12f;
                     // Leave a central doorway for each pair of adjacent rooms.
                     if (a >= 0 && b >= 0) {
                         float mid = (col + end) * .5f,
                                 halfDoor = Math.min(.43f, (end - col) * .31f);
-                        wall(s, horizontal, row, col, mid - halfDoor, .43f, 0xF7FAF3);
-                        wall(s, horizontal, row, mid + halfDoor, end, .43f, 0xF7FAF3);
+                        wall(
+                                s,
+                                horizontal,
+                                row,
+                                col,
+                                mid - halfDoor,
+                                .43f,
+                                thickness,
+                                wallColor,
+                                capColor);
+                        wall(
+                                s,
+                                horizontal,
+                                row,
+                                mid + halfDoor,
+                                end,
+                                .43f,
+                                thickness,
+                                wallColor,
+                                capColor);
                     } else {
-                        wall(s, horizontal, row, col, end, a == -1 ? .86f : .28f, 0xEFF4EB);
+                        wall(
+                                s,
+                                horizontal,
+                                row,
+                                col,
+                                end,
+                                a == -1 ? .86f : .28f,
+                                thickness,
+                                wallColor,
+                                capColor);
                     }
                 }
                 col = end;
@@ -57,18 +170,45 @@ final class PlanGeometry {
         }
     }
 
+    private static int wallBodyColor(boolean interior, int material) {
+        return switch (material) {
+            case WALL_CONCRETE -> 0xDCE4DF;
+            case WALL_GLASS -> 0xB4DCE0;
+            case WALL_DRYWALL -> 0xFAF9F2;
+            default -> interior ? 0xF7FAF3 : 0xEFF4EB;
+        };
+    }
+
+    private static int wallCapColor(int material) {
+        return switch (material) {
+            case WALL_CONCRETE -> 0x3D595C;
+            case WALL_GLASS -> 0x5C99A0;
+            case WALL_DRYWALL -> 0x8BA59E;
+            default -> 0x60847D;
+        };
+    }
+
     private static int tile(FloorPlan p, boolean horizontal, int col, int row) {
         return horizontal ? p.tile(col, row) : p.tile(row, col);
     }
 
     private static void wall(
-            Shapes s, boolean horizontal, float line, float a, float b, float h, int color) {
+            Shapes s,
+            boolean horizontal,
+            float line,
+            float a,
+            float b,
+            float h,
+            float thickness,
+            int color,
+            int capColor) {
+        if (b - a <= .005f) return;
         float mid = (a + b) * .5f;
         float x = horizontal ? mid : line, z = horizontal ? line : mid;
-        float w = horizontal ? b - a : .116f, d = horizontal ? .12f : b - a;
+        float w = horizontal ? b - a : thickness * .97f, d = horizontal ? thickness : b - a;
         if (!horizontal) h += .007f;
         s.box(x, h * .5f, z, w, h, d, color);
-        s.box(x, h + .023f, z, w, .046f, d, 0x60847D);
+        s.box(x, h + .023f, z, w, .046f, d, capColor);
     }
 
     /** Furniture dimensions are relative to the footprint, not the world axes. */

@@ -11,16 +11,30 @@ import android.graphics.*;
 import android.graphics.drawable.*;
 import android.net.Uri;
 import android.os.*;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.*;
 import android.widget.*;
 
+import dev.wifidiorama.ai.AiCoordinator;
+import dev.wifidiorama.ai.AiPhotoPrep;
+import dev.wifidiorama.ai.AiRunServiceKt;
+import dev.wifidiorama.ai.AiRuntime;
+import dev.wifidiorama.ai.AiTaskBarView;
+import dev.wifidiorama.ai.PreparedPhoto;
+import dev.wifidiorama.ai.WifiAiController;
 import dev.wifidiorama.radio.WifiSurvey;
 
-import java.util.Locale;
+import kotlin.Pair;
 
-public final class MainActivity extends Activity {
+import java.io.File;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+public final class MainActivity extends Activity implements WifiAiController.HostProvider {
     private static final int GONE = View.GONE, VISIBLE = View.VISIBLE;
     private static final int PAPER = 0xFFF1F6F5,
             INK = 0xFF152F31,
@@ -29,13 +43,100 @@ public final class MainActivity extends Activity {
             PALE = 0xFFE0F2EA,
             GRAY = 0xFFE7EFED,
             WHITE = Color.WHITE;
-    private static final int SCAN = 43;
+    private static final int SCAN = 43, REQ_PICK_PHOTO = 45, REQ_CAPTURE_PHOTO = 46;
     private Stage stage;
     private FloorPlan plan;
     private WifiSurvey radio;
     private SignalTrend trend;
     private boolean denied;
     private Readings readings;
+    private AiCoordinator ai;
+    private WifiAiController aiController;
+    private AiTaskBarView aiTaskBar;
+    private final ExecutorService photoExecutor = Executors.newSingleThreadExecutor();
+    private Consumer<PreparedPhoto> pendingPhotoCallback;
+    private File pendingCameraFile;
+    private final Runnable aiListener = this::syncAiUi;
+    private final WifiAiController.Host aiHost =
+            new WifiAiController.Host() {
+                @Override
+                public FloorPlan floorPlan() {
+                    return plan;
+                }
+
+                @Override
+                public Readings readings() {
+                    return readings;
+                }
+
+                @Override
+                public WifiSurvey wifiSurvey() {
+                    return radio;
+                }
+
+                @Override
+                public SignalTrend signalTrend() {
+                    return trend;
+                }
+
+                @Override
+                public Stage stage() {
+                    return stage;
+                }
+
+                @Override
+                public void switchToDemoMode() {
+                    if (stage.real) switchPage(false);
+                    else syncAll();
+                }
+
+                @Override
+                public void switchToRealMode() {
+                    if (!stage.real) switchPage(true);
+                    else syncAll();
+                }
+
+                @Override
+                public void updateFloorPlanMeta(FloorPlan updated) {
+                    updated.save(MainActivity.this);
+                    plan = FloorPlan.load(MainActivity.this);
+                    if (stage.real) stage.plan = plan;
+                    syncAll();
+                }
+
+                @Override
+                public void syncUi() {
+                    syncAll();
+                }
+            };
+
+    @Override
+    public WifiAiController.Host aiHost() {
+        return aiHost;
+    }
+
+    @Override
+    public void reopenPlanEditorWithDraft(FloorPlan newDraft, FloorPlan undoBaseline) {
+        stopRoaming();
+        syncRadio();
+        PlanEditor.showWithDraft(
+                this,
+                plan,
+                newDraft,
+                undoBaseline,
+                aiController,
+                this::openFloorPlanPhotoChooser,
+                () -> {
+                    radio.clear();
+                    plan = FloorPlan.load(this);
+                    readings.clear(plan);
+                    stage.clearAiOverlays();
+                    stage.setCustomScenario(null);
+                    stage.switchMode(true, plan);
+                    syncAll();
+                });
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean paused, scrubbing, compact, wide, full, inForeground, roaming;
     private final Runnable roamTick =
@@ -59,21 +160,25 @@ public final class MainActivity extends Activity {
 
     private long last;
     private int pending = -2, lastSecond = -1;
-    private LinearLayout switches, footer, controlRow, demo, measure, head;
+    private LinearLayout switches, footer, controlRow, demo, measure, head, aiOverlayBar;
     private TextView badge,
             modeDemo,
             modeRadio,
             link,
+            aiHubBtn,
             trail,
             wave,
+            livingAiBtn,
             hint,
             overview,
             clock,
             sceneCaption,
             edit,
-            stat;
+            stat,
+            overlayToggleBtn,
+            overlayClearBtn;
     private TextView sampleCount, storePoint, fingerprint, picked, detail;
-    private ImageView play, undo;
+    private ImageView play, undo, keyIcon;
     private final TextView[] names = new TextView[3], places = new TextView[3];
     private final LinearLayout[] subjects = new LinearLayout[3];
     private TextView scanStatus;
@@ -119,6 +224,8 @@ public final class MainActivity extends Activity {
                                     | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                                     | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         }
+        ai = AiRuntime.get(this);
+        aiController = AiRuntime.controller(this);
         plan = FloorPlan.load(this);
         readings = new Readings(this, plan);
         radio = new WifiSurvey(this, this::syncRadio);
@@ -144,19 +251,38 @@ public final class MainActivity extends Activity {
                     return insets;
                 });
         head = row();
-        head.setPadding(dp(19), 0, dp(10), 0);
+        head.setPadding(dp(16), 0, dp(8), 0);
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.ic_home);
-        head.addView(logo, lp(33, 33));
-        TextView title = label("上帝视角", 21, INK, true);
-        title.setPadding(dp(10), 0, 0, 0);
+        head.addView(logo, lp(31, 31));
+        TextView title = label("上帝视角", 19, INK, true);
+        title.setPadding(dp(8), 0, 0, 0);
         head.addView(title, flex());
+        aiHubBtn =
+                button(
+                        "AI 管家",
+                        "spark",
+                        WHITE,
+                        MINT,
+                        16,
+                        () -> aiController.openSpatialConcierge(this, aiHost));
+        aiHubBtn.setTextSize(12);
+        aiHubBtn.setPadding(dp(10), 0, dp(10), 0);
+        head.addView(aiHubBtn, lp(WRAP_CONTENT, 32));
+        spacer(head, 6);
         link = button("未连接", "wifi", MINT, PALE, 16, () -> switchPage(true));
         link.setTextSize(12);
-        link.setPadding(dp(11), 0, dp(11), 0);
-        head.addView(link, lp(WRAP_CONTENT, 33));
-        head.addView(icon("info", "关于空间感知", this::about), lp(42, 42));
-        root.addView(head, lp(MATCH_PARENT, compact ? 50 : 66));
+        link.setPadding(dp(9), 0, dp(9), 0);
+        head.addView(link, lp(WRAP_CONTENT, 32));
+        keyIcon =
+                icon(
+                        "key",
+                        "OpenAI API Key 设置",
+                        () -> ai.openKeyDialog(this, null));
+        head.addView(keyIcon, lp(38, 38));
+        head.addView(icon("info", "关于空间感知", this::about), lp(38, 38));
+        root.addView(head, lp(MATCH_PARENT, compact ? 48 : 60));
+
         switches = row();
         switches.setPadding(dp(4), dp(4), dp(4), dp(4));
         switches.setBackground(bg(0xFFE1EBE9, 16));
@@ -164,7 +290,7 @@ public final class MainActivity extends Activity {
         modeRadio = button("Wi-Fi 实测", "wifi", SUB, 0, 13, () -> switchPage(true));
         switches.addView(modeDemo, flex());
         switches.addView(modeRadio, flex());
-        LinearLayout.LayoutParams sw = lp(MATCH_PARENT, compact ? 42 : 48);
+        LinearLayout.LayoutParams sw = lp(MATCH_PARENT, compact ? 40 : 46);
         sw.setMargins(dp(18), 0, dp(18), dp(wide ? 3 : 5));
         root.addView(switches, sw);
 
@@ -187,6 +313,41 @@ public final class MainActivity extends Activity {
         badge.setPadding(dp(9), 0, dp(12), 0);
         badge.setBackground(bg(0xEFFFFFFF, 15));
         floatView(badge, WRAP_CONTENT, 31, TOP | START, 16, 9);
+
+        // Floating AI heatmap/overlay toggle bar (appears when AI overlays or predictions are active)
+        aiOverlayBar = row();
+        aiOverlayBar.setVisibility(GONE);
+        overlayToggleBtn =
+                button(
+                        "预测热图",
+                        "spark",
+                        WHITE,
+                        0xFF4F46E5,
+                        14,
+                        () -> {
+                            stage.showAiHeatmap = !stage.showAiHeatmap;
+                            syncAll();
+                        });
+        overlayToggleBtn.setTextSize(11);
+        overlayToggleBtn.setPadding(dp(9), 0, dp(9), 0);
+        overlayClearBtn =
+                button(
+                        "清除预览",
+                        "",
+                        INK,
+                        0xF0FFFFFF,
+                        14,
+                        () -> {
+                            stage.clearAiOverlays();
+                            syncAll();
+                        });
+        overlayClearBtn.setTextSize(11);
+        overlayClearBtn.setPadding(dp(8), 0, dp(8), 0);
+        aiOverlayBar.addView(overlayToggleBtn, lp(WRAP_CONTENT, 28));
+        spacer(aiOverlayBar, 6);
+        aiOverlayBar.addView(overlayClearBtn, lp(WRAP_CONTENT, 28));
+        floatView(aiOverlayBar, WRAP_CONTENT, 30, TOP | START, 16, 46);
+
         edit = button("画户型", "edit", INK, WHITE, 15, this::editPlan);
         edit.setTextSize(12);
         floatView(edit, 92, 33, TOP | END, 16, 9);
@@ -214,6 +375,12 @@ public final class MainActivity extends Activity {
         floatView(controlRow, WRAP_CONTENT, 40, BOTTOM | END, 14, 10);
         hint = label("", 11, SUB, false);
         floatView(hint, WRAP_CONTENT, 40, BOTTOM | START, 18, 10);
+
+        // Persistent minimized AI task bar
+        aiTaskBar = new AiTaskBarView(this, ai);
+        LinearLayout.LayoutParams taskBarLp = lp(MATCH_PARENT, WRAP_CONTENT);
+        taskBarLp.setMargins(dp(14), dp(4), dp(14), dp(4));
+        root.addView(aiTaskBar, taskBarLp);
 
         footer = column();
         footer.setBackground(bg(WHITE, 25));
@@ -250,12 +417,25 @@ public final class MainActivity extends Activity {
             if (state.getBoolean("full")) expand();
             syncAll();
         }
+        String interrupted = ai.consumeInterruptedNotice();
+        if (interrupted != null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("AI 分析中断提醒")
+                    .setMessage(interrupted)
+                    .setPositiveButton("知道了", null)
+                    .show();
+        }
     }
 
     private void buildDemo() {
         LinearLayout bar = row();
-        overview = label("全屋动态", 17, INK, true);
+        overview = label("全屋动态", 16, INK, true);
         bar.addView(overview, flex());
+        livingAiBtn = button("AI 实景", "spark", WHITE, MINT, 16, this::toggleLivingScenario);
+        livingAiBtn.setTextSize(11.5f);
+        livingAiBtn.setPadding(dp(9), 0, dp(9), 0);
+        bar.addView(livingAiBtn, lp(WRAP_CONTENT, 32));
+        spacer(bar, 5);
         trail =
                 button(
                         "轨迹",
@@ -279,11 +459,11 @@ public final class MainActivity extends Activity {
                             syncAll();
                         });
         for (TextView v : new TextView[] {trail, wave}) {
-            v.setTextSize(12);
-            bar.addView(v, lp(74, 32));
-            spacer(bar, 6);
+            v.setTextSize(11.5f);
+            bar.addView(v, lp(68, 32));
+            spacer(bar, 5);
         }
-        demo.addView(bar, lp(-1, compact ? 40 : 44));
+        demo.addView(bar, lp(-1, compact ? 38 : 42));
         LinearLayout list = row();
         for (int i = 0; i < 3; i++) {
             final int id = i;
@@ -307,7 +487,7 @@ public final class MainActivity extends Activity {
             if (i > 0) spacer(list, 7);
             list.addView(item, flex());
         }
-        demo.addView(list, lp(-1, compact ? 56 : 66));
+        demo.addView(list, lp(-1, compact ? 54 : 62));
         LinearLayout timeline = row();
         play = icon("pause", "暂停模拟", this::togglePlay);
         play.setBackground(buttonBg(MINT, 20));
@@ -344,9 +524,28 @@ public final class MainActivity extends Activity {
         clock.setTypeface(Typeface.MONOSPACE);
         clock.setGravity(CENTER);
         timeline.addView(clock, lp(85, -1));
-        demo.addView(timeline, lp(-1, compact ? 52 : 64));
+        demo.addView(timeline, lp(-1, compact ? 48 : 58));
         sceneCaption = label("轻触角色跟随 · 轨迹与无线波纹均为模拟", 12, SUB, false);
         demo.addView(sceneCaption, lp(-1, 22));
+    }
+
+    private void toggleLivingScenario() {
+        if (stage.customScenario == null) {
+            aiController.launchLivingScenario(this, aiHost);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("AI 实景生活模拟")
+                .setMessage("当前正在自己的户型与实测信号上运行 AI 演绎。")
+                .setPositiveButton("重新生成剧情", (d, w) -> aiController.launchLivingScenario(this, aiHost))
+                .setNeutralButton(
+                        "切回样板间",
+                        (d, w) -> {
+                            stage.setCustomScenario(null);
+                            syncAll();
+                        })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void buildMeasure() {
@@ -375,20 +574,61 @@ public final class MainActivity extends Activity {
                             syncAll();
                         });
         row.addView(undo, lp(38, 38));
-        measure.addView(row, lp(-1, 43));
+        measure.addView(row, lp(-1, 41));
         picked = label("", 13, INK, true);
-        measure.addView(picked, lp(-1, 25));
+        measure.addView(picked, lp(-1, 24));
         detail = label("", 12, SUB, false);
-        measure.addView(detail, lp(-1, 26));
+        measure.addView(detail, lp(-1, 24));
+
         LinearLayout group = row();
         storePoint = button("记录信号", "pin", WHITE, MINT, 15, this::record);
         fingerprint = button("房间指纹", "plane", MINT, PALE, 15, this::showScan);
         group.addView(storePoint, flex());
         spacer(group, 10);
         group.addView(fingerprint, flex());
-        LinearLayout.LayoutParams buttons = lp(-1, 46);
-        buttons.setMargins(0, dp(6), 0, dp(7));
+        LinearLayout.LayoutParams buttons = lp(-1, 44);
+        buttons.setMargins(0, dp(5), 0, dp(6));
         measure.addView(group, buttons);
+
+        // AI-driven spatial tools row
+        LinearLayout aiRow = row();
+        TextView coachBtn =
+                button(
+                        "AI 采样指导",
+                        "pin",
+                        MINT,
+                        PALE,
+                        13,
+                        () -> aiController.launchSurveyCoach(this, aiHost));
+        TextView optBtn =
+                button(
+                        "路由优化",
+                        "router",
+                        MINT,
+                        PALE,
+                        13,
+                        () -> aiController.launchOptimizer(this, aiHost));
+        TextView askBtn =
+                button(
+                        "空间管家",
+                        "chat",
+                        MINT,
+                        PALE,
+                        13,
+                        () -> aiController.openSpatialConcierge(this, aiHost));
+        for (TextView b : new TextView[] {coachBtn, optBtn, askBtn}) {
+            b.setTextSize(12);
+            b.setPadding(dp(6), 0, dp(6), 0);
+        }
+        aiRow.addView(coachBtn, flex());
+        spacer(aiRow, 6);
+        aiRow.addView(optBtn, flex());
+        spacer(aiRow, 6);
+        aiRow.addView(askBtn, flex());
+        LinearLayout.LayoutParams aiLp = lp(-1, 36);
+        aiLp.setMargins(0, 0, 0, dp(5));
+        measure.addView(aiRow, aiLp);
+
         LinearLayout legend = row();
         String[] text = {"强", "良好", "偏弱", "弱"};
         int[] levels = {-50, -61, -72, -83};
@@ -400,8 +640,8 @@ public final class MainActivity extends Activity {
         TextView clear = label("清空数据", 12, SUB, true);
         clear.setGravity(CENTER);
         clear.setOnClickListener(v -> confirmClear());
-        legend.addView(clear, lp(67, 32));
-        measure.addView(legend, lp(-1, 32));
+        legend.addView(clear, lp(67, 30));
+        measure.addView(legend, lp(-1, 30));
     }
 
     private void switchPage(boolean real) {
@@ -432,6 +672,25 @@ public final class MainActivity extends Activity {
         syncAll();
     }
 
+    private void syncAiUi() {
+        if (aiTaskBar != null) aiTaskBar.sync();
+        if (keyIcon != null) {
+            keyIcon.setImageDrawable(new Glyph("key", ai.getConfigured() ? MINT : SUB));
+        }
+        if (aiOverlayBar != null) {
+            boolean hasOverlays =
+                    stage.aiHeatmap != null
+                            || Float.isFinite(stage.previewRouterX)
+                            || Float.isFinite(stage.coachTargetX)
+                            || !stage.callouts.isEmpty();
+            aiOverlayBar.setVisibility(!full && hasOverlays ? VISIBLE : GONE);
+            if (overlayToggleBtn != null) {
+                overlayToggleBtn.setVisibility(stage.aiHeatmap != null ? VISIBLE : GONE);
+                overlayToggleBtn.setText(stage.showAiHeatmap ? "预测热图 · 切实测" : "实测热图 · 切预测");
+            }
+        }
+    }
+
     private void syncAll() {
         stage.drawScene();
         selected(trail, stage.trails, "trail", PALE);
@@ -439,7 +698,14 @@ public final class MainActivity extends Activity {
         play.setImageDrawable(new Glyph(paused ? "play" : "pause", WHITE));
         play.setContentDescription(paused ? "播放模拟" : "暂停模拟");
         if (!stage.real) {
-            badge.setText(paused ? "样板间 · 已暂停" : "样板间 · 模拟中");
+            boolean customSim = stage.customScenario != null;
+            badge.setText(
+                    customSim
+                            ? (paused ? "AI 实景 · 已暂停" : "AI 实景 · 演绎中")
+                            : (paused ? "样板间 · 已暂停" : "样板间 · 模拟中"));
+            if (livingAiBtn != null) {
+                livingAiBtn.setText(customSim ? "AI 实景✓" : "AI 实景");
+            }
             hint.setText(stage.active == -1 ? "拖动旋转 · 双指缩放" : "跟随中 · 双击复位");
             for (int i = 0; i < 3; i++) {
                 int tone = Stage.COLORS[i];
@@ -447,10 +713,12 @@ public final class MainActivity extends Activity {
                         bg(stage.active == i ? ((tone & 0xFFFFFF) | 0x18000000) : 0xFFF3F7F6, 15);
                 if (stage.active == i) back.setStroke(dp(1), tone);
                 subjects[i].setBackground(back);
+                names[i].setText(stage.actorName(i));
             }
             updateSubjects();
             position.setProgress((int) (stage.seconds * 100));
         }
+        syncAiUi();
         syncRadio();
     }
 
@@ -460,18 +728,23 @@ public final class MainActivity extends Activity {
         clock.setText(String.format(Locale.ROOT, "00:%02d/01:00", lastSecond));
         int here = 0;
         for (int i = 0; i < 3; i++) {
-            Motion.Pose q = Motion.at(i, stage.seconds);
+            Motion.Pose q = stage.actorPose(i, stage.seconds);
             int room = stage.plan.roomAt(q.x, q.z);
             if (room == stage.room) here++;
             places[i].setText(stage.plan.roomName(room));
         }
         overview.setText(
                 stage.active >= 0
-                        ? "跟随 · " + Stage.NAMES[stage.active]
+                        ? "跟随 · " + stage.actorName(stage.active)
                         : stage.room >= 0
                                 ? stage.plan.roomName(stage.room) + " · " + here + " 位"
-                                : "全屋动态");
-        sceneCaption.setText(stage.active >= 0 ? "轻触同一角色退出跟随 · 当前为模拟轨迹" : "轻触角色跟随 · 轨迹与无线波纹均为模拟");
+                                : stage.customScenario != null ? "AI 实景" : "全屋动态");
+        if (stage.customScenario != null) {
+            sceneCaption.setText(stage.customScenario.captionAt(stage.active, stage.seconds));
+        } else {
+            sceneCaption.setText(
+                    stage.active >= 0 ? "轻触同一角色退出跟随 · 当前为模拟轨迹" : "轻触角色跟随 · 轨迹与无线波纹均为模拟");
+        }
     }
 
     private void syncRadio() {
@@ -510,15 +783,18 @@ public final class MainActivity extends Activity {
                         : radio.busy() || roaming
                                 ? radio.status()
                                 : !readings.points.isEmpty()
-                                        ? "圆点为实测，色块为同一房间内的插值"
-                                        : speed + "数据只保存在本机");
+                                        ? (stage.showAiHeatmap
+                                                ? "当前显示 AI 物理预测热图，可点击上方切回实测"
+                                                : "圆点为实测，色块为同一房间内的插值")
+                                        : speed + "离线测点存于本机，AI 分析需确认后发送");
         fingerprint.setText(roaming ? "漫游中" : "房间指纹");
         if (scanStatus != null) refreshScan();
         stage.labels.invalidate();
     }
 
     private void record() {
-        if (radio.link() == null) {
+        WifiSurvey.Link now = radio.link();
+        if (now == null) {
             toast("请先连接 Wi-Fi");
             return;
         }
@@ -526,9 +802,15 @@ public final class MainActivity extends Activity {
             toast("先在户型上点选你所在的位置");
             return;
         }
-        int value = radio.link().rssi;
-        readings.add(plan, stage.selX, stage.selZ, value);
-        toast(plan.roomName(stage.room) + " 已记录 " + value + " dBm");
+        readings.add(
+                plan,
+                stage.selX,
+                stage.selZ,
+                now.rssi,
+                now.frequency,
+                now.speed,
+                System.currentTimeMillis());
+        toast(plan.roomName(stage.room) + " 已记录 " + now.rssi + " dBm");
         syncAll();
     }
 
@@ -541,13 +823,18 @@ public final class MainActivity extends Activity {
         String[] choices = new String[n];
         for (int i = 0; i < n; i++) {
             Readings.Point p = readings.points.get(n - 1 - i);
+            String freq =
+                    p.frequencyMHz > 0
+                            ? String.format(Locale.ROOT, "  %.1fG", p.frequencyMHz / 1000f)
+                            : "";
             choices[i] =
                     String.format(
                             Locale.ROOT,
-                            "%02d    %s      %d dBm",
+                            "%02d    %s      %d dBm%s",
                             n - i,
                             plan.roomName(plan.roomAt(p.x, p.z)),
-                            p.rssi);
+                            p.rssi,
+                            freq);
         }
         new AlertDialog.Builder(this)
                 .setTitle("本机信号点 · 最近 160 条")
@@ -576,6 +863,7 @@ public final class MainActivity extends Activity {
                             stopRoaming();
                             readings.clear(plan);
                             radio.clear();
+                            stage.clearAiOverlays();
                             stage.room = -1;
                             stage.selX = Float.NaN;
                             syncAll();
@@ -589,13 +877,95 @@ public final class MainActivity extends Activity {
         PlanEditor.show(
                 this,
                 plan,
+                aiController,
+                this::openFloorPlanPhotoChooser,
                 () -> {
                     radio.clear();
                     plan = FloorPlan.load(this);
                     readings.clear(plan);
+                    stage.clearAiOverlays();
+                    stage.setCustomScenario(null);
                     stage.switchMode(true, plan);
                     syncAll();
                 });
+    }
+
+    private void openFloorPlanPhotoChooser(Consumer<PreparedPhoto> callback) {
+        pendingPhotoCallback = callback;
+        String[] options = {"从相册/文件选择户型图", "直接拍照导入"};
+        new AlertDialog.Builder(this)
+                .setTitle("导入户型图照片")
+                .setItems(
+                        options,
+                        (d, which) -> {
+                            if (which == 0) {
+                                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                                pick.setType("image/*");
+                                try {
+                                    startActivityForResult(pick, REQ_PICK_PHOTO);
+                                } catch (Exception e) {
+                                    toast("无法打开系统图片选择器");
+                                }
+                            } else {
+                                try {
+                                    Pair<File, Uri> created =
+                                            AiPhotoPrep.INSTANCE.createCameraFile(this);
+                                    pendingCameraFile = created.getFirst();
+                                    Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                                    cam.putExtra(MediaStore.EXTRA_OUTPUT, created.getSecond());
+                                    cam.addFlags(
+                                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                                    startActivityForResult(cam, REQ_CAPTURE_PHOTO);
+                                } catch (Exception e) {
+                                    toast("当前设备无法启动相机拍照，请改用相册选择");
+                                }
+                            }
+                        })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_PHOTO && resultCode == RESULT_OK && data != null) {
+            Uri uri = data.getData();
+            Consumer<PreparedPhoto> cb = pendingPhotoCallback;
+            pendingPhotoCallback = null;
+            if (uri == null || cb == null) return;
+            photoExecutor.execute(
+                    () -> {
+                        try {
+                            PreparedPhoto prepared = AiPhotoPrep.INSTANCE.prepareFromUri(this, uri);
+                            main.post(() -> cb.accept(prepared));
+                        } catch (Exception e) {
+                            main.post(() -> toast("无法读取所选图片或文件超过 5 MB"));
+                        }
+                    });
+        } else if (requestCode == REQ_CAPTURE_PHOTO) {
+            File file = pendingCameraFile;
+            Consumer<PreparedPhoto> cb = pendingPhotoCallback;
+            pendingCameraFile = null;
+            pendingPhotoCallback = null;
+            if (file == null) return;
+            if (resultCode != RESULT_OK || cb == null) {
+                // Always clean up unused capture file
+                photoExecutor.execute(file::delete);
+                return;
+            }
+            photoExecutor.execute(
+                    () -> {
+                        try {
+                            PreparedPhoto prepared = AiPhotoPrep.INSTANCE.prepareFromFile(file);
+                            main.post(() -> cb.accept(prepared));
+                        } catch (Exception e) {
+                            main.post(() -> toast("无法处理拍摄的照片，请重试"));
+                        }
+                    });
+        }
     }
 
     private void showScan() {
@@ -607,7 +977,7 @@ public final class MainActivity extends Activity {
         note.setSingleLine(false);
         note.setLineSpacing(dp(2), 1);
         content.addView(note, lp(-1, -2));
-        TextView explain = label("仅此功能请求精确位置，用于前台 Wi-Fi 扫描。热点标识加盐散列后存于本机。", 12, SUB, false);
+        TextView explain = label("仅此功能请求精确位置，用于前台 Wi-Fi 扫描。热点标识加盐散列后存于本机，绝不上传原始 BSSID/SSID。", 12, SUB, false);
         explain.setSingleLine(false);
         explain.setPadding(0, dp(8), 0, dp(10));
         content.addView(explain, lp(-1, -2));
@@ -631,7 +1001,9 @@ public final class MainActivity extends Activity {
         scanStatus.setSingleLine(false);
         scanStatus.setPadding(0, dp(12), 0, dp(12));
         content.addView(scanStatus, lp(-1, -2));
-        content.addView(button("识别本机", "pin", WHITE, MINT, 13, () -> requestScan(-1)), lp(-1, 48));
+        content.addView(button("识别本机", "pin", WHITE, MINT, 13, () -> requestScan(-1)), lp(-1, 46));
+
+        LinearLayout actionRow = row();
         TextView travel =
                 button(
                         roaming ? "停止漫游" : "开始漫游",
@@ -656,10 +1028,25 @@ public final class MainActivity extends Activity {
                             scanDialog.dismiss();
                             syncRadio();
                         });
+        TextView aiDiagBtn =
+                button(
+                        "AI 标定诊断",
+                        "spark",
+                        MINT,
+                        PALE,
+                        13,
+                        () -> {
+                            if (scanDialog != null) scanDialog.dismiss();
+                            aiController.launchFingerprintCoach(this, aiHost);
+                        });
+        actionRow.addView(travel, flex());
+        spacer(actionRow, 8);
+        actionRow.addView(aiDiagBtn, flex());
         LinearLayout.LayoutParams prm = lp(-1, 44);
         prm.topMargin = dp(8);
-        content.addView(travel, prm);
-        TextView desc = label("漫游时每 35 秒尝试识别，离开实测页或退到后台即停止。", 12, SUB, false);
+        content.addView(actionRow, prm);
+
+        TextView desc = label("漫游时每 35 秒尝试识别，离开实测页或退到后台即停止。AI 诊断仅发送匿名距离矩阵。", 12, SUB, false);
         desc.setSingleLine(false);
         desc.setPadding(0, dp(7), 0, 0);
         content.addView(desc, lp(-1, -2));
@@ -761,16 +1148,28 @@ public final class MainActivity extends Activity {
 
     private void about() {
         new AlertDialog.Builder(this)
-                .setTitle("上帝视角  ·  0.1.0")
+                .setTitle("上帝视角  ·  0.2.0")
                 .setMessage(
                         "立体沙盘\n"
-                            + "四个房间、家具、两个人、橘猫和无线波纹都是演示模型。拖动旋转，双指平移或缩放，点按角色跟随。\n\n"
-                            + "Wi-Fi 实测\n"
-                            + "顶部数值来自本机当前连接。先画自己的户型或使用样板图，再到对应位置记录信号。色块为局部估算。\n\n"
-                            + "房间指纹\n"
-                            + "按需扫描附近热点，估计拿着手机的人在哪个已标定房间。不能自动识别墙、家具、其他人或宠物。数据仅在本机保存。")
+                            + "支持经典样板间与 AI 实景生活模拟。拖动旋转，双指平移或缩放，点按角色跟随。\n\n"
+                            + "Wi-Fi 实测与离线运行\n"
+                            + "不配置 API Key 时，画户型、3D 沙盘、信号记录、本地插值热图与房间指纹均可完全离线运行。\n\n"
+                            + "AI 空间感知（GPT-6.3 Astra）\n"
+                            + "可选配置 OpenAI API Key（默认仅内存保留，支持 Keystore 加密存储）。支持识图建户型、采样向导、墙体衰减与路由/Mesh 3D 预览、多轮空间管家与指纹诊断。\n\n"
+                            + "隐私边界\n"
+                            + "每次发送前必须经过内容确认（store=false）。系统严格过滤 BSSID、SSID、MAC 地址与地理坐标，仅发送相对 11×8 网格、匿名信道统计与 dBm 读数。")
                 .setPositiveButton("知道了", null)
                 .show();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra(AiRunServiceKt.EXTRA_SHOW_AI_TASK, false)) {
+            intent.removeExtra(AiRunServiceKt.EXTRA_SHOW_AI_TASK);
+            ai.restore(this);
+        }
     }
 
     @Override
@@ -803,6 +1202,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (scanDialog != null) scanDialog.dismiss();
+        photoExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -811,6 +1211,15 @@ public final class MainActivity extends Activity {
         super.onResume();
         stage.gl.onResume();
         inForeground = true;
+        ai.addListener(aiListener);
+        boolean showTask =
+                getIntent() != null
+                        && getIntent().getBooleanExtra(AiRunServiceKt.EXTRA_SHOW_AI_TASK, false);
+        if (showTask && getIntent() != null) {
+            getIntent().removeExtra(AiRunServiceKt.EXTRA_SHOW_AI_TASK);
+        }
+        ai.onActivityResumed(this, showTask);
+        syncAiUi();
         stage.drawScene();
         last = SystemClock.elapsedRealtime();
         main.post(advance);
@@ -824,6 +1233,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         inForeground = false;
+        ai.removeListener(aiListener);
+        ai.onActivityPaused();
         main.removeCallbacks(advance);
         stage.gl.onPause();
         super.onPause();
@@ -907,7 +1318,7 @@ public final class MainActivity extends Activity {
     private ImageView icon(String id, String description, Runnable action) {
         ImageView v = new ImageView(this);
         v.setBackground(buttonBg(0, 18));
-        v.setPadding(dp(9), dp(9), dp(9), dp(9));
+        v.setPadding(dp(8), dp(8), dp(8), dp(8));
         v.setImageDrawable(new Glyph(id, INK));
         v.setContentDescription(description);
         v.setOnClickListener(t -> action.run());
@@ -920,9 +1331,9 @@ public final class MainActivity extends Activity {
         v.setGravity(CENTER);
         v.setBackground(buttonBg(background, radius));
         if (!icon.isEmpty()) {
-            int gap = (text.length() > 3 ? 12 : 8);
+            int gap = (text.length() > 3 ? 10 : 8);
             v.setPadding(dp(gap), 0, dp(gap), 0);
-            mark(v, icon, color, 18);
+            mark(v, icon, color, 17);
         }
         v.setOnClickListener(b -> action.run());
         return v;

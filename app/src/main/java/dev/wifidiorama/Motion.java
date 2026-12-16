@@ -1,8 +1,8 @@
 package dev.wifidiorama;
 
 /** Routes use keyframes [time, x, z]. Identical adjacent locations are intentional pauses. */
-final class Motion {
-    static final int DURATION = 60;
+public final class Motion {
+    public static final int DURATION = 60;
     private static final float[][][] PATHS = {
         {
             {0, 4.17f, 1.55f},
@@ -67,11 +67,11 @@ final class Motion {
         }
     };
 
-    static final class Pose {
-        final float x, z, angle, phase;
-        final boolean moving;
+    public static final class Pose {
+        public final float x, z, angle, phase;
+        public final boolean moving;
 
-        Pose(float x, float z, float angle, float phase, boolean moving) {
+        public Pose(float x, float z, float angle, float phase, boolean moving) {
             this.x = x;
             this.z = z;
             this.angle = angle;
@@ -80,16 +80,30 @@ final class Motion {
         }
     }
 
-    static Pose at(int id, float seconds) {
-        float[][] route = PATHS[id];
-        float t = ((seconds % DURATION) + DURATION) % DURATION;
-        float dist = 0, angle = id == 0 ? 2.8f : -1.57f;
+    public static Pose at(int id, float seconds) {
+        return sampleRoute(PATHS[id], seconds, id == 2 ? 22f : 9.4f, id == 0 ? 2.8f : -1.57f);
+    }
+
+    public static Pose sampleRoute(
+            float[][] route, float seconds, float phaseScale, float initialAngle) {
+        if (!Float.isFinite(seconds)) throw new IllegalArgumentException("Non-finite time");
+        if (route == null || route.length == 0) {
+            return new Pose(5.5f, 4f, initialAngle, 0f, false);
+        }
+        if (route.length == 1) {
+            return new Pose(route[0][1], route[0][2], initialAngle, 0f, false);
+        }
+        float duration = route[route.length - 1][0];
+        if (duration <= 0f) duration = DURATION;
+        float t = ((seconds % duration) + duration) % duration;
+        float dist = 0, angle = initialAngle;
         for (int i = 1; i < route.length; i++) {
             float[] a = route[i - 1], b = route[i];
             float dx = b[1] - a[1], dz = b[2] - a[2], d = (float) Math.hypot(dx, dz);
             float heading = d > 0 ? (float) Math.atan2(dx, dz) : angle;
             if (t < b[0]) {
-                float u = (t - a[0]) / (b[0] - a[0]);
+                float span = Math.max(.0001f, b[0] - a[0]);
+                float u = (t - a[0]) / span;
                 float turn = Math.min(1, (t - a[0]) / .22f);
                 angle +=
                         turn
@@ -101,12 +115,13 @@ final class Motion {
                         a[1] + u * dx,
                         a[2] + u * dz,
                         angle,
-                        (dist + d * u) * (id == 2 ? 22 : 9.4f),
+                        (dist + d * u) * phaseScale,
                         d > 0);
             }
             dist += d;
             angle = heading;
         }
-        throw new IllegalArgumentException("Non-finite time");
+        float[] last = route[route.length - 1];
+        return new Pose(last[1], last[2], angle, dist * phaseScale, false);
     }
 }

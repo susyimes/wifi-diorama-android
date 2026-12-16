@@ -30,17 +30,30 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import dev.wifidiorama.ai.AiCoordinator;
+import dev.wifidiorama.ai.AiRuntime;
+import dev.wifidiorama.ai.AiTaskBarView;
+import dev.wifidiorama.ai.PreparedPhoto;
+import dev.wifidiorama.ai.WifiAiController;
+
 import java.util.ArrayDeque;
+import java.util.function.Consumer;
 
 /** Session-local editing. Only a confirmed save can change a survey's coordinates. */
 final class PlanEditor {
+    interface PhotoRequester {
+        void pickFloorPlanPhoto(Consumer<PreparedPhoto> callback);
+    }
+
     private static final int PAPER = 0xFFF4F7F5, TEXT = 0xFF142F30, TEAL = 0xFF087B65;
     private static final int MUTED = 0xFF536D6A, PALE = 0xFFE0EFEB, WHITE = Color.WHITE;
-    private static final int ERASE = 5;
-    private static final String[] TOOLS = {"", "沙发", "圆桌", "床", "绿植", "擦除"};
+    private static final int ROUTER = 5, ERASE = 6;
+    private static final String[] TOOLS = {"", "沙发", "圆桌", "床", "绿植", "路由", "擦除"};
     private final Activity activity;
     private final Runnable afterSave;
     private final FloorPlan current;
+    private final WifiAiController aiController;
+    private final PhotoRequester photoRequester;
     private FloorPlan draft;
     private final String initial;
     private final ArrayDeque<FloorPlan> undo = new ArrayDeque<>();
@@ -48,18 +61,59 @@ final class PlanEditor {
     private int brush, tool;
     private final Dialog window;
     private final Board board;
-    private TextView undoButton, saveButton, changeName, count, example, guide;
+    private TextView undoButton, saveButton, changeName, count, example, guide, photoBadge;
+    private EditText aiPromptInput;
+    private PreparedPhoto pendingPhoto;
+    private AiTaskBarView editorTaskBar;
+    private Runnable editorTaskListener;
 
-    static void show(Activity a, FloorPlan current, Runnable afterSave) {
-        new PlanEditor(a, current, afterSave).open();
+    static void show(
+            Activity a,
+            FloorPlan current,
+            WifiAiController aiController,
+            PhotoRequester photoRequester,
+            Runnable afterSave) {
+        new PlanEditor(a, current, null, null, aiController, photoRequester, afterSave).open();
     }
 
-    private PlanEditor(Activity a, FloorPlan current, Runnable afterSave) {
+    static void showWithDraft(
+            Activity a,
+            FloorPlan current,
+            FloorPlan initialDraft,
+            FloorPlan undoBaseline,
+            WifiAiController aiController,
+            PhotoRequester photoRequester,
+            Runnable afterSave) {
+        new PlanEditor(
+                        a,
+                        current,
+                        initialDraft,
+                        undoBaseline,
+                        aiController,
+                        photoRequester,
+                        afterSave)
+                .open();
+    }
+
+    private PlanEditor(
+            Activity a,
+            FloorPlan current,
+            FloorPlan prefilledDraft,
+            FloorPlan undoBaseline,
+            WifiAiController aiController,
+            PhotoRequester photoRequester,
+            Runnable afterSave) {
         this.activity = a;
         this.current = current;
+        this.aiController = aiController;
+        this.photoRequester = photoRequester;
         this.afterSave = afterSave;
-        draft = current.custom() ? current.copy() : FloorPlan.blank();
-        initial = draft.encode();
+        FloorPlan base = current.custom() ? current.copy() : FloorPlan.blank();
+        initial = base.encode();
+        draft = prefilledDraft != null ? prefilledDraft.copy() : base;
+        if (undoBaseline != null && !undoBaseline.encode().equals(draft.encode())) {
+            undo.addLast(undoBaseline.copy());
+        }
         // Dialog routes both legacy back and predictive back through cancel().
         window =
                 new Dialog(a, android.R.style.Theme_Material_Light_NoActionBar) {
@@ -111,7 +165,7 @@ final class PlanEditor {
 
     private LinearLayout.LayoutParams equal(int height, boolean gap) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(height), 1);
-        if (gap) p.leftMargin = dp(6);
+        if (gap) p.leftMargin = dp(5);
         return p;
     }
 
@@ -119,8 +173,8 @@ final class PlanEditor {
         LinearLayout bar = row(false);
         TextView text = label(title, 15, TEXT, true);
         text.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        bar.addView(text, equal(46, false));
-        if (accessory != null) bar.addView(accessory, WRAP_CONTENT, dp(46));
+        bar.addView(text, equal(44, false));
+        if (accessory != null) bar.addView(accessory, WRAP_CONTENT, dp(44));
         parent.addView(bar, MATCH_PARENT, WRAP_CONTENT);
     }
 
@@ -145,6 +199,12 @@ final class PlanEditor {
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout body = row(true);
         body.setPadding(dp(16), dp(6), dp(16), dp(16));
+
+        // AI FloorPlan Generator & Conversational Editor card
+        if (aiController != null) {
+            body.addView(buildAiAssistantCard(), MATCH_PARENT, WRAP_CONTENT);
+        }
+
         LinearLayout area = row(true);
         area.setBackground(surface(WHITE, 22, 0));
         area.setPadding(dp(12), 0, dp(12), dp(11));
@@ -161,6 +221,7 @@ final class PlanEditor {
                                 draft.fillExample();
                             } else {
                                 for (int i = 0; i < SIZE; i++) draft.paint(i, -1);
+                                draft.clearRouter();
                             }
                             tool = 0;
                             record(previous);
@@ -172,7 +233,9 @@ final class PlanEditor {
         guide.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         guide.setPadding(dp(1), dp(12), dp(1), dp(2));
         area.addView(guide, MATCH_PARENT, WRAP_CONTENT);
-        body.addView(area, MATCH_PARENT, WRAP_CONTENT);
+        LinearLayout.LayoutParams areaLp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        areaLp.topMargin = dp(10);
+        body.addView(area, areaLp);
 
         changeName = action("", this::rename);
         section(body, "划分房间", changeName);
@@ -191,10 +254,10 @@ final class PlanEditor {
             roomKeys[i].setSingleLine(true);
             roomKeys[i].setAutoSizeTextTypeUniformWithConfiguration(
                     10, 14, 1, TypedValue.COMPLEX_UNIT_SP);
-            palette.addView(roomKeys[i], equal(48, i != 0));
+            palette.addView(roomKeys[i], equal(46, i != 0));
         }
         body.addView(palette, MATCH_PARENT, WRAP_CONTENT);
-        section(body, "布置家具", null);
+        section(body, "家具与路由器", null);
         LinearLayout furniture = row(false);
         for (int i = 1; i < TOOLS.length; i++) {
             int id = i;
@@ -208,16 +271,35 @@ final class PlanEditor {
             tools[i].setPadding(dp(2), 0, dp(2), 0);
             tools[i].setSingleLine(true);
             tools[i].setAutoSizeTextTypeUniformWithConfiguration(
-                    10, 14, 1, TypedValue.COMPLEX_UNIT_SP);
-            furniture.addView(tools[i], equal(48, i > 1));
+                    9, 13, 1, TypedValue.COMPLEX_UNIT_SP);
+            furniture.addView(tools[i], equal(46, i > 1));
         }
         body.addView(furniture, MATCH_PARENT, WRAP_CONTENT);
         TextView hint = label("网格表示房间的相对位置和大小，不代表实际距离。", 12, MUTED, false);
-        hint.setPadding(0, dp(14), 0, 0);
+        hint.setPadding(0, dp(12), 0, 0);
         hint.setGravity(Gravity.START);
         body.addView(hint, MATCH_PARENT, WRAP_CONTENT);
         scroll.addView(body, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
+
+        if (aiController != null) {
+            AiCoordinator coord = AiRuntime.get(activity);
+            editorTaskBar = new AiTaskBarView(activity, coord);
+            LinearLayout.LayoutParams tbLp =
+                    new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+            tbLp.setMargins(dp(14), dp(4), dp(14), dp(4));
+            root.addView(editorTaskBar, tbLp);
+            editorTaskListener = () -> editorTaskBar.sync();
+            coord.addListener(editorTaskListener);
+            editorTaskBar.sync();
+            window.setOnDismissListener(
+                    d -> {
+                        if (editorTaskListener != null) {
+                            coord.removeListener(editorTaskListener);
+                            editorTaskListener = null;
+                        }
+                    });
+        }
 
         LinearLayout footer = row(false);
         footer.setPadding(dp(16), dp(10), dp(16), dp(12));
@@ -239,6 +321,109 @@ final class PlanEditor {
         window.show();
         if (w != null) w.setLayout(MATCH_PARENT, MATCH_PARENT);
         root.requestApplyInsets();
+    }
+
+    private LinearLayout buildAiAssistantCard() {
+        LinearLayout card = row(true);
+        card.setBackground(surface(WHITE, 18, 0));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        LinearLayout top = row(false);
+        TextView heading = label("AI 识图建户型 · 自然语言修改", 13, TEAL, true);
+        heading.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        top.addView(heading, equal(26, false));
+        photoBadge = label("", 11, TEAL, true);
+        photoBadge.setPadding(dp(8), dp(2), dp(8), dp(2));
+        photoBadge.setBackground(surface(PALE, 10, 0));
+        photoBadge.setVisibility(View.GONE);
+        photoBadge.setOnClickListener(
+                v -> {
+                    pendingPhoto = null;
+                    refreshPhotoBadge();
+                });
+        top.addView(photoBadge, WRAP_CONTENT, WRAP_CONTENT);
+        card.addView(top, MATCH_PARENT, WRAP_CONTENT);
+
+        aiPromptInput = new EditText(activity);
+        aiPromptInput.setHint("如：两室一厅南向客厅，或把书房扩大一格、路由放客厅电视旁");
+        aiPromptInput.setTextColor(TEXT);
+        aiPromptInput.setHintTextColor(0xFF7D9391);
+        aiPromptInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        aiPromptInput.setSingleLine(true);
+        aiPromptInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        aiPromptInput.setBackground(surface(PAPER, 12, 0));
+        aiPromptInput.setPadding(dp(11), dp(9), dp(11), dp(9));
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        inLp.topMargin = dp(6);
+        card.addView(aiPromptInput, inLp);
+
+        LinearLayout btnRow = row(false);
+        LinearLayout.LayoutParams btnRowLp =
+                new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        btnRowLp.topMargin = dp(8);
+        TextView pickPhoto =
+                action(
+                        "选户型图 / 拍照",
+                        () -> {
+                            if (photoRequester == null) return;
+                            photoRequester.pickFloorPlanPhoto(
+                                    prepared -> {
+                                        pendingPhoto = prepared;
+                                        refreshPhotoBadge();
+                                    });
+                        });
+        pickPhoto.setBackground(surface(PALE, 12, 0));
+        pickPhoto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+
+        TextView runAi = action("AI 生成 / 修改", this::triggerAiPlan);
+        runAi.setTextColor(WHITE);
+        runAi.setBackground(surface(TEAL, 12, 0));
+        runAi.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+
+        btnRow.addView(pickPhoto, equal(38, false));
+        btnRow.addView(runAi, equal(38, true));
+        card.addView(btnRow, btnRowLp);
+        return card;
+    }
+
+    private void refreshPhotoBadge() {
+        if (photoBadge == null) return;
+        if (pendingPhoto != null) {
+            photoBadge.setText("已附户型图 ×");
+            photoBadge.setVisibility(View.VISIBLE);
+        } else {
+            photoBadge.setVisibility(View.GONE);
+        }
+    }
+
+    private void triggerAiPlan() {
+        if (aiController == null) return;
+        String text = aiPromptInput != null ? aiPromptInput.getText().toString().trim() : "";
+        FloorPlan snapshotBefore = draft.copy();
+        aiController.launchFloorPlanGeneration(
+                activity,
+                snapshotBefore,
+                text,
+                pendingPhoto,
+                (liveAct, newPlan, summary) -> {
+                    if (liveAct == activity
+                            && window.isShowing()
+                            && !activity.isFinishing()
+                            && !activity.isDestroyed()) {
+                        FloorPlan before = draft.copy();
+                        draft = newPlan;
+                        pendingPhoto = null;
+                        if (aiPromptInput != null) aiPromptInput.setText("");
+                        refreshPhotoBadge();
+                        record(before);
+                    } else if (liveAct instanceof WifiAiController.HostProvider
+                            && !liveAct.isFinishing()
+                            && !liveAct.isDestroyed()) {
+                        // Reopen PlanEditor on the live Activity (handles both closed editor and rotation).
+                        ((WifiAiController.HostProvider) liveAct)
+                                .reopenPlanEditorWithDraft(newPlan, snapshotBefore);
+                    }
+                });
     }
 
     @SuppressWarnings("deprecation")
@@ -297,6 +482,7 @@ final class PlanEditor {
         saveButton.setAlpha(saveButton.isEnabled() ? 1 : .48f);
         if (tool == 0)
             guide.setText(activity.getString(R.string.drawing_tip, draft.roomName(brush)));
+        else if (tool == ROUTER) guide.setText("轻点房间格子放置或移动路由器，用于 3D 展示与信号预测。");
         else if (tool == ERASE) guide.setText("从家具起笔只擦家具，从空地起笔擦除整个格子。");
         else if (tool == SOFA || tool == BED)
             guide.setText(
@@ -447,6 +633,19 @@ final class PlanEditor {
                 drawItem(c, item);
                 c.restore();
             }
+            if (draft.hasRouter()) {
+                float rx = draft.routerX(), rz = draft.routerZ();
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xFF153C40);
+                c.drawRoundRect(rx - .28f, rz - .20f, rx + .28f, rz + .20f, .08f, .08f, paint);
+                paint.setColor(0xFF55FFBB);
+                c.drawCircle(rx, rz, .085f, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(.045f);
+                paint.setColor(0xAA087B65);
+                c.drawCircle(rx, rz, .38f, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
             c.restore();
         }
 
@@ -508,7 +707,12 @@ final class PlanEditor {
             } else if (event == MotionEvent.ACTION_UP && before != null) {
                 int cell = cell(e.getX(), e.getY());
                 if (tool == 0 || tool == ERASE) trace(cell);
-                else if (cell >= 0 && !draft.place(cell, tool)) {
+                else if (tool == ROUTER && cell >= 0) {
+                    int x = cell % W, z = cell / W;
+                    if (!draft.setRouter(x + .5f, z + .5f)) {
+                        Toast.makeText(activity, "请先涂出房间再放置路由器", Toast.LENGTH_SHORT).show();
+                    }
+                } else if (cell >= 0 && !draft.place(cell, tool)) {
                     int at = draft.anchor(cell);
                     if (at == -1 || draft.item(at) != tool || tool == SOFA || tool == BED)
                         Toast.makeText(
@@ -550,8 +754,14 @@ final class PlanEditor {
             for (int i = 1; i <= n; i++) {
                 int cell =
                         from + Math.round(dx * i / (float) n) + W * Math.round(dz * i / (float) n);
-                if (tool == ERASE) draft.erase(cell, itemsOnly);
-                else draft.paint(cell, brush);
+                if (tool == ERASE) {
+                    if (draft.hasRouter()
+                            && Math.floor(draft.routerX()) == cell % W
+                            && Math.floor(draft.routerZ()) == cell / W) {
+                        draft.clearRouter();
+                    }
+                    draft.erase(cell, itemsOnly);
+                } else draft.paint(cell, brush);
             }
             last = to;
             invalidate();

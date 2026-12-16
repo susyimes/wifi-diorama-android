@@ -3,10 +3,10 @@ package dev.wifidiorama;
 import java.util.Arrays;
 
 /** Small procedural mesh builder. Each vertex is position, lit linear approximation and opacity. */
-final class Shapes {
-    static final int STRIDE = 7;
-    float[] data = new float[8192];
-    int size;
+public final class Shapes {
+    public static final int STRIDE = 7;
+    public float[] data = new float[8192];
+    public int size;
     private static final float TAU = (float) (2 * Math.PI);
     private final float[] px = new float[24], pz = new float[24];
 

@@ -4,11 +4,11 @@ import android.graphics.*;
 import android.graphics.drawable.Drawable;
 
 /** Small, resolution-independent outline icons. */
-final class Glyph extends Drawable {
+public final class Glyph extends Drawable {
     final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     final String kind;
 
-    Glyph(String kind, int color) {
+    public Glyph(String kind, int color) {
         this.kind = kind;
         p.setColor(color);
     }
@@ -123,6 +123,40 @@ final class Glyph extends Drawable {
             case "dot" -> {
                 p.setStyle(Paint.Style.FILL);
                 c.drawCircle(12, 12, 6, p);
+            }
+            case "spark" -> {
+                Path q = new Path();
+                q.moveTo(12, 2.5f);
+                q.quadTo(12.8f, 11.2f, 21.5f, 12);
+                q.quadTo(12.8f, 12.8f, 12, 21.5f);
+                q.quadTo(11.2f, 12.8f, 2.5f, 12);
+                q.quadTo(11.2f, 11.2f, 12, 2.5f);
+                c.drawPath(q, p);
+            }
+            case "key" -> {
+                c.drawCircle(8, 12, 4.2f, p);
+                path(c, 12.2f, 12, 21, 12, 21, 15.5f);
+                path(c, 17.5f, 12, 17.5f, 15);
+            }
+            case "chat" -> {
+                c.drawRoundRect(3, 4, 21, 17, 3.5f, 3.5f, p);
+                path(c, 7, 17, 6, 21, 11, 17);
+                path(c, 7.5f, 9.5f, 16.5f, 9.5f);
+                path(c, 7.5f, 13, 13.5f, 13);
+            }
+            case "router" -> {
+                c.drawRoundRect(3, 13, 21, 20, 2.5f, 2.5f, p);
+                path(c, 7, 13, 5, 5);
+                path(c, 17, 13, 19, 5);
+                c.drawArc(8.5f, 5, 15.5f, 12, 220, 100, false, p);
+                p.setStyle(Paint.Style.FILL);
+                c.drawCircle(8, 16.5f, 1.1f, p);
+                c.drawCircle(12, 16.5f, 1.1f, p);
+            }
+            case "camera" -> {
+                c.drawRoundRect(3, 7, 21, 19, 2.5f, 2.5f, p);
+                path(c, 8, 7, 9.5f, 4.5f, 14.5f, 4.5f, 16, 7);
+                c.drawCircle(12, 13, 3.2f, p);
             }
         }
         c.restore();

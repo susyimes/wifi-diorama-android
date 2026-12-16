@@ -21,8 +21,11 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /** Main-thread facade. Link telemetry is independent of user-initiated location scans. */
 public final class WifiSurvey {
@@ -34,6 +37,52 @@ public final class WifiSurvey {
             rssi = info.getRssi();
             frequency = Math.max(0, info.getFrequency());
             speed = Math.max(0, info.getLinkSpeed());
+        }
+
+        public Link(int rssi, int frequency, int speed) {
+            this.rssi = rssi;
+            this.frequency = Math.max(0, frequency);
+            this.speed = Math.max(0, speed);
+        }
+    }
+
+    /** Strictly aggregate channel congestion stats; never contains BSSIDs, SSIDs, or MACs. */
+    public static final class ChannelSummary {
+        public final int totalFreshAps;
+        public final int band24Count;
+        public final int band5Count;
+        public final int band6Count;
+        public final int strongestNeighborDbm;
+        public final int busiest24Channel;
+        public final int busiest24Count;
+        public final int busiest5Channel;
+        public final int busiest5Count;
+        public final Map<Integer, Integer> channelCounts;
+        public final long capturedAtMs;
+
+        public ChannelSummary(
+                int totalFreshAps,
+                int band24Count,
+                int band5Count,
+                int band6Count,
+                int strongestNeighborDbm,
+                int busiest24Channel,
+                int busiest24Count,
+                int busiest5Channel,
+                int busiest5Count,
+                Map<Integer, Integer> channelCounts,
+                long capturedAtMs) {
+            this.totalFreshAps = totalFreshAps;
+            this.band24Count = band24Count;
+            this.band5Count = band5Count;
+            this.band6Count = band6Count;
+            this.strongestNeighborDbm = strongestNeighborDbm;
+            this.busiest24Channel = busiest24Channel;
+            this.busiest24Count = busiest24Count;
+            this.busiest5Channel = busiest5Channel;
+            this.busiest5Count = busiest5Count;
+            this.channelCounts = Collections.unmodifiableMap(new LinkedHashMap<>(channelCounts));
+            this.capturedAtMs = capturedAtMs;
         }
     }
 
@@ -54,6 +103,8 @@ public final class WifiSurvey {
     private long requestUs;
     private int estimatedRoom = RadioMap.UNKNOWN;
     private Link currentLink;
+    private ChannelSummary lastChannelSummary;
+    private RadioMap.Diagnostics lastDiagnostics;
     private String message;
 
     public WifiSurvey(Context context, Runnable onChanged) {
@@ -75,6 +126,14 @@ public final class WifiSurvey {
 
     public Link link() {
         return currentLink;
+    }
+
+    public ChannelSummary channelSummary() {
+        return lastChannelSummary;
+    }
+
+    public RadioMap.Diagnostics diagnostics() {
+        return lastDiagnostics != null ? lastDiagnostics : calibration.map.diagnose(null);
     }
 
     public boolean busy() {
@@ -120,6 +179,8 @@ public final class WifiSurvey {
     public void clear() {
         cancelScan();
         discardEstimate();
+        lastChannelSummary = null;
+        lastDiagnostics = null;
         calibration.clear();
         update("已清空房间指纹");
     }
@@ -131,6 +192,14 @@ public final class WifiSurvey {
 
     public void locate() {
         request(FIND);
+    }
+
+    public static int frequencyToChannel(int freqMHz) {
+        if (freqMHz == 2484) return 14;
+        if (freqMHz >= 2412 && freqMHz <= 2472) return (freqMHz - 2407) / 5;
+        if (freqMHz >= 5180 && freqMHz <= 5885) return (freqMHz - 5000) / 5;
+        if (freqMHz >= 5955 && freqMHz <= 7115) return (freqMHz - 5950) / 5;
+        return 0;
     }
 
     private final Runnable refresh =
@@ -277,8 +346,54 @@ public final class WifiSurvey {
             return;
         }
         RadioMap.Scan scan = calibration.scan(requestUs, endUs);
+        int fresh = 0, band24 = 0, band5 = 0, band6 = 0, strongest = -127;
+        Map<Integer, Integer> chCounts = new TreeMap<>();
+        int busy24Ch = 0, busy24Cnt = 0, busy5Ch = 0, busy5Cnt = 0;
         for (ScanResult result : results) {
             scan.add(result.BSSID, result.level, result.timestamp);
+            if (result.timestamp > requestUs
+                    && result.timestamp <= endUs
+                    && result.level >= -90
+                    && result.level < 0) {
+                fresh++;
+                if (result.level > strongest) strongest = result.level;
+                int freq = result.frequency;
+                int ch = frequencyToChannel(freq);
+                if (ch > 0) {
+                    int cnt = chCounts.getOrDefault(ch, 0) + 1;
+                    chCounts.put(ch, cnt);
+                    if (freq < 3000) {
+                        band24++;
+                        if (cnt > busy24Cnt) {
+                            busy24Cnt = cnt;
+                            busy24Ch = ch;
+                        }
+                    } else if (freq < 5925) {
+                        band5++;
+                        if (cnt > busy5Cnt) {
+                            busy5Cnt = cnt;
+                            busy5Ch = ch;
+                        }
+                    } else {
+                        band6++;
+                    }
+                }
+            }
+        }
+        if (fresh > 0) {
+            lastChannelSummary =
+                    new ChannelSummary(
+                            fresh,
+                            band24,
+                            band5,
+                            band6,
+                            strongest,
+                            busy24Ch,
+                            busy24Cnt,
+                            busy5Ch,
+                            busy5Cnt,
+                            chCounts,
+                            System.currentTimeMillis());
         }
         Map<String, Integer> sample = scan.strongest();
         if (sample.isEmpty()) {
@@ -287,9 +402,11 @@ public final class WifiSurvey {
             finish("需要至少 2 个有效热点");
         } else if (pendingRoom != FIND) {
             calibration.save(pendingRoom, sample);
+            lastDiagnostics = calibration.map.diagnose(null);
             finish("已标定 " + sample.size() + " 个热点 · " + rooms() + " 间");
         } else {
-            estimatedRoom = calibration.map.estimate(sample);
+            lastDiagnostics = calibration.map.diagnose(sample);
+            estimatedRoom = lastDiagnostics.acceptedRoom;
             if (estimatedRoom == RadioMap.UNKNOWN) {
                 finish("匹配不确定，建议补充标定");
             } else {

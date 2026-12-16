@@ -6,23 +6,69 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
 /** Pure Java model. No hardware identifiers survive ingestion. */
-final class RadioMap {
-    static final int UNKNOWN = -1;
-    static final int MIN_APS = 2;
-    static final int MAX_APS = 12;
-    static final int PER_ROOM = 5;
+public final class RadioMap {
+    public static final int UNKNOWN = -1;
+    public static final int MIN_APS = 2;
+    public static final int MAX_APS = 12;
+    public static final int PER_ROOM = 5;
     private static final double MAX_COST = 11;
     private static final double MIN_LEAD = 3;
     private final Map<Integer, List<Map<String, Integer>>> rooms = new HashMap<>();
 
+    /** Privacy-safe diagnostics summary with zero BSSIDs or hashed tokens. */
+    public static final class Diagnostics {
+        public final Map<Integer, Integer> roomSampleCounts;
+        public final Map<String, Double> pairwiseRoomDistance;
+        public final int observedApCount;
+        public final int bestRoom;
+        public final double bestCost;
+        public final int bestSharedAps;
+        public final double bestOverlap;
+        public final int secondRoom;
+        public final double secondCost;
+        public final double margin;
+        public final int acceptedRoom;
+        public final String rejectReason;
+
+        Diagnostics(
+                Map<Integer, Integer> roomSampleCounts,
+                Map<String, Double> pairwiseRoomDistance,
+                int observedApCount,
+                int bestRoom,
+                double bestCost,
+                int bestSharedAps,
+                double bestOverlap,
+                int secondRoom,
+                double secondCost,
+                int acceptedRoom,
+                String rejectReason) {
+            this.roomSampleCounts = Collections.unmodifiableMap(roomSampleCounts);
+            this.pairwiseRoomDistance = Collections.unmodifiableMap(pairwiseRoomDistance);
+            this.observedApCount = observedApCount;
+            this.bestRoom = bestRoom;
+            this.bestCost = bestCost;
+            this.bestSharedAps = bestSharedAps;
+            this.bestOverlap = bestOverlap;
+            this.secondRoom = secondRoom;
+            this.secondCost = secondCost;
+            this.margin =
+                    Double.isFinite(bestCost) && Double.isFinite(secondCost)
+                            ? secondCost - bestCost
+                            : Double.NaN;
+            this.acceptedRoom = acceptedRoom;
+            this.rejectReason = rejectReason;
+        }
+    }
+
     /** Only accept APs observed during this request. A successful broadcast can contain old APs. */
-    static final class Scan {
+    public static final class Scan {
         private static final Pattern MAC = Pattern.compile("[0-9a-f]{2}(:[0-9a-f]{2}){5}");
         private final Map<String, Integer> levels = new HashMap<>();
         private final long startUs;
@@ -30,7 +76,7 @@ final class RadioMap {
         private final byte[] salt;
         private final MessageDigest digest;
 
-        Scan(long startUs, long endUs, byte[] salt) {
+        public Scan(long startUs, long endUs, byte[] salt) {
             this.startUs = startUs;
             this.endUs = endUs;
             this.salt = salt;
@@ -41,7 +87,7 @@ final class RadioMap {
             }
         }
 
-        void add(String bssid, int dbm, long timestampUs) {
+        public void add(String bssid, int dbm, long timestampUs) {
             if (timestampUs <= startUs
                     || timestampUs > endUs
                     || bssid == null
@@ -63,7 +109,7 @@ final class RadioMap {
             levels.merge(key.toString(), dbm, Math::max);
         }
 
-        Map<String, Integer> strongest() {
+        public Map<String, Integer> strongest() {
             List<String> keys = new ArrayList<>(levels.keySet());
             keys.sort(
                     (a, b) -> {
@@ -79,52 +125,166 @@ final class RadioMap {
         }
     }
 
-    int size() {
+    public int size() {
         return rooms.size();
     }
 
-    int count(int room) {
+    public int count(int room) {
         return samples(room).size();
     }
 
-    List<Map<String, Integer>> samples(int room) {
+    public List<Map<String, Integer>> samples(int room) {
         return rooms.getOrDefault(room, Collections.emptyList());
     }
 
-    void clear() {
+    public void clear() {
         rooms.clear();
     }
 
-    void learn(int room, Map<String, Integer> sample) {
+    public void learn(int room, Map<String, Integer> sample) {
         if (room < 0 || sample.size() < MIN_APS || sample.size() > MAX_APS) return;
         List<Map<String, Integer>> list = rooms.computeIfAbsent(room, key -> new ArrayList<>());
         if (list.size() == PER_ROOM) list.remove(0);
         list.add(new HashMap<>(sample));
     }
 
-    int estimate(Map<String, Integer> current) {
-        if (size() < 2 || current.size() < MIN_APS) return UNKNOWN;
-        int closest = UNKNOWN;
-        double best = Double.POSITIVE_INFINITY;
-        double second = best;
+    public int estimate(Map<String, Integer> current) {
+        return diagnose(current).acceptedRoom;
+    }
+
+    public Diagnostics diagnose(Map<String, Integer> current) {
+        Map<Integer, Integer> counts = new LinkedHashMap<>();
+        List<Integer> ids = new ArrayList<>(rooms.keySet());
+        Collections.sort(ids);
+        for (int id : ids) counts.put(id, rooms.get(id).size());
+
+        Map<String, Double> pairwise = new LinkedHashMap<>();
+        for (int i = 0; i < ids.size(); i++) {
+            for (int j = i + 1; j < ids.size(); j++) {
+                int a = ids.get(i), b = ids.get(j);
+                double minDist = Double.POSITIVE_INFINITY;
+                for (Map<String, Integer> sa : rooms.get(a)) {
+                    for (Map<String, Integer> sb : rooms.get(b)) {
+                        minDist = Math.min(minDist, distance(sa, sb));
+                    }
+                }
+                pairwise.put(a + "-" + b, minDist);
+            }
+        }
+
+        int observed = current == null ? 0 : current.size();
+        if (size() < 2) {
+            return new Diagnostics(
+                    counts,
+                    pairwise,
+                    observed,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    0,
+                    0,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    UNKNOWN,
+                    "NOT_ENOUGH_ROOMS");
+        }
+        if (current == null) {
+            return new Diagnostics(
+                    counts,
+                    pairwise,
+                    0,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    0,
+                    0,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    UNKNOWN,
+                    "NO_QUERY_SCAN");
+        }
+        if (current.size() < MIN_APS) {
+            return new Diagnostics(
+                    counts,
+                    pairwise,
+                    observed,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    0,
+                    0,
+                    UNKNOWN,
+                    Double.POSITIVE_INFINITY,
+                    UNKNOWN,
+                    "NOT_ENOUGH_APS");
+        }
+
+        int closest = UNKNOWN, runnerUp = UNKNOWN;
+        double best = Double.POSITIVE_INFINITY, second = Double.POSITIVE_INFINITY;
+        int bestShared = 0;
+        double bestOverlap = 0;
         for (Map.Entry<Integer, List<Map<String, Integer>>> entry : rooms.entrySet()) {
             // Compare runners-up across rooms, not across samples from the same room.
             double cost = Double.POSITIVE_INFINITY;
+            int roomShared = 0;
+            double roomOverlap = 0;
             for (Map<String, Integer> trained : entry.getValue()) {
-                cost = Math.min(cost, distance(trained, current));
+                PairMetrics m = measure(trained, current);
+                if (m.cost < cost) {
+                    cost = m.cost;
+                    roomShared = m.shared;
+                    roomOverlap = m.overlap;
+                }
             }
             if (cost < best) {
                 second = best;
+                runnerUp = closest;
                 best = cost;
                 closest = entry.getKey();
-            } else {
-                second = Math.min(second, cost);
+                bestShared = roomShared;
+                bestOverlap = roomOverlap;
+            } else if (cost < second) {
+                second = cost;
+                runnerUp = entry.getKey();
             }
         }
-        return best <= MAX_COST && second - best >= MIN_LEAD ? closest : UNKNOWN;
+
+        int accepted = UNKNOWN;
+        String reason;
+        if (!Double.isFinite(best)) {
+            reason = "NO_OVERLAP";
+        } else if (best > MAX_COST) {
+            reason = "COST_TOO_HIGH";
+        } else if (second - best < MIN_LEAD) {
+            reason = "MARGIN_TOO_SMALL";
+        } else {
+            accepted = closest;
+            reason = "NONE";
+        }
+        return new Diagnostics(
+                counts,
+                pairwise,
+                observed,
+                closest,
+                best,
+                bestShared,
+                bestOverlap,
+                runnerUp,
+                second,
+                accepted,
+                reason);
     }
 
-    private static double distance(Map<String, Integer> a, Map<String, Integer> b) {
+    private static final class PairMetrics {
+        final double cost;
+        final int shared;
+        final double overlap;
+
+        PairMetrics(double cost, int shared, double overlap) {
+            this.cost = cost;
+            this.shared = shared;
+            this.overlap = overlap;
+        }
+    }
+
+    private static PairMetrics measure(Map<String, Integer> a, Map<String, Integer> b) {
         int shared = 0;
         double squared = 0;
         for (Map.Entry<String, Integer> reading : a.entrySet()) {
@@ -135,7 +295,13 @@ final class RadioMap {
             squared += delta * delta;
         }
         double overlap = (double) shared / Math.max(a.size(), b.size());
-        if (shared < MIN_APS || overlap < .5) return Double.POSITIVE_INFINITY;
-        return Math.sqrt(squared / shared) + 10 * (1 - overlap);
+        if (shared < MIN_APS || overlap < .5) {
+            return new PairMetrics(Double.POSITIVE_INFINITY, shared, overlap);
+        }
+        return new PairMetrics(Math.sqrt(squared / shared) + 10 * (1 - overlap), shared, overlap);
+    }
+
+    private static double distance(Map<String, Integer> a, Map<String, Integer> b) {
+        return measure(a, b).cost;
     }
 }

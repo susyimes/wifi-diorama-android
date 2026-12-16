@@ -6,27 +6,65 @@ import android.opengl.GLSurfaceView;
 import android.view.*;
 import android.widget.FrameLayout;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
 
 /** Synchronizes GL model, Android annotations and gesture picking from the same frame. */
-final class Stage extends FrameLayout {
-    static final String[] NAMES = {"小川", "小葵", "橘子"};
-    static final int[] COLORS = {0xFF316BD6, 0xFFC55077, 0xFFBF6A11};
+public final class Stage extends FrameLayout {
+    public static final String[] NAMES = {"小川", "小葵", "橘子"};
+    public static final int[] COLORS = {0xFF316BD6, 0xFFC55077, 0xFFBF6A11};
+
+    public interface CustomScenario {
+        FloorPlan floorPlan();
+
+        String actorName(int index);
+
+        Motion.Pose poseAt(int index, float seconds);
+
+        String captionAt(int activeActor, float seconds);
+
+        boolean showHeatmap();
+    }
+
+    public static final class SpatialCallout {
+        public final float x, z;
+        public final String label;
+        public final int color;
+
+        public SpatialCallout(float x, float z, String label, int color) {
+            this.x = x;
+            this.z = z;
+            this.label = label;
+            this.color = color;
+        }
+    }
+
     final GLSurfaceView gl;
     final View labels;
     private final DioramaRenderer renderer = new DioramaRenderer();
     private final float unit;
     private final FloorPlan showroom = FloorPlan.showroom();
-    FloorPlan plan = showroom;
-    Readings data;
-    float seconds, selX = Float.NaN, selZ;
-    boolean real, trails = true, waves = true;
-    int active = -1, estimate = -1, room = -1;
-    float yaw, pitch, zoom, cx, cz;
-    Runnable changed;
+    public FloorPlan plan = showroom;
+    public Readings data;
+    public float seconds, selX = Float.NaN, selZ;
+    public boolean real, trails = true, waves = true;
+    public int active = -1, estimate = -1, room = -1;
+    public float yaw, pitch, zoom, cx, cz;
+    public Runnable changed;
+
+    // LLM-driven spatial overlays & custom living diorama scenario
+    public CustomScenario customScenario;
+    public Bitmap aiHeatmap;
+    public boolean showAiHeatmap;
+    public float previewRouterX = Float.NaN, previewRouterZ = Float.NaN;
+    public String previewRouterLabel = "";
+    public float coachTargetX = Float.NaN, coachTargetZ = Float.NaN;
+    public String coachTargetLabel = "";
+    public final List<SpatialCallout> callouts = new ArrayList<>();
+
     private Camera cam;
     Motion.Pose[] poses;
 
@@ -71,15 +109,43 @@ final class Stage extends FrameLayout {
         reset();
     }
 
-    void switchMode(boolean live, FloorPlan p) {
+    public void switchMode(boolean live, FloorPlan p) {
         real = live;
-        plan = live ? p : showroom;
+        if (live) {
+            plan = p;
+        } else {
+            plan = customScenario != null ? customScenario.floorPlan() : showroom;
+        }
         room = active = -1;
         selX = Float.NaN;
         reset();
     }
 
-    void reset() {
+    public void setCustomScenario(CustomScenario scenario) {
+        customScenario = scenario;
+        if (!real) {
+            plan = scenario != null ? scenario.floorPlan() : showroom;
+            active = -1;
+            room = -1;
+            drawScene();
+        }
+        if (changed != null) changed.run();
+    }
+
+    public String actorName(int index) {
+        if (customScenario != null) {
+            String n = customScenario.actorName(index);
+            if (n != null && !n.isEmpty()) return n;
+        }
+        return NAMES[index];
+    }
+
+    public Motion.Pose actorPose(int index, float t) {
+        if (customScenario != null) return customScenario.poseAt(index, t);
+        return Motion.at(index, t);
+    }
+
+    public void reset() {
         yaw = real ? 0 : .45f;
         pitch = real ? 1.45f : .85f;
         zoom = 1;
@@ -89,7 +155,7 @@ final class Stage extends FrameLayout {
         drawScene();
     }
 
-    void overhead() {
+    public void overhead() {
         yaw = 0;
         pitch = 1.5707963f;
         zoom = 1;
@@ -99,7 +165,7 @@ final class Stage extends FrameLayout {
         drawScene();
     }
 
-    void follow(int id) {
+    public void follow(int id) {
         if (active == id) reset();
         else {
             room = -1;
@@ -110,28 +176,94 @@ final class Stage extends FrameLayout {
         if (changed != null) changed.run();
     }
 
-    void focusRoom(int id) {
+    public void focusRoom(int id) {
+        if (!plan.hasRoom(id)) return;
         room = id;
-        if (real) {
-            float[] p = plan.center(room);
-            if (p != null) {
+        float[] p = plan.center(room);
+        if (p != null) {
+            cx = p[0];
+            cz = p[1];
+            zoom = Math.max(zoom, 1.25f);
+            if (real) {
                 selX = p[0];
                 selZ = p[1];
             }
         }
         drawScene();
+        if (changed != null) changed.run();
     }
 
-    void drawScene() {
+    public void highlightPoint(float x, float z) {
+        int r = plan.roomAt(x, z);
+        if (r < 0) return;
+        room = r;
+        selX = x;
+        selZ = z;
+        cx = Math.max(0, Math.min(11, x));
+        cz = Math.max(0, Math.min(8, z));
+        zoom = Math.max(zoom, 1.35f);
+        drawScene();
+        if (changed != null) changed.run();
+    }
+
+    public void setCoachTarget(float x, float z, String label) {
+        coachTargetX = x;
+        coachTargetZ = z;
+        coachTargetLabel = label == null ? "" : label;
+        if (Float.isFinite(x) && Float.isFinite(z) && plan.roomAt(x, z) >= 0) {
+            selX = x;
+            selZ = z;
+            room = plan.roomAt(x, z);
+            cx = Math.max(0, Math.min(11, x));
+            cz = Math.max(0, Math.min(8, z));
+        }
+        drawScene();
+        if (changed != null) changed.run();
+    }
+
+    public void setRouterPreview(float x, float z, String label, Bitmap predictedHeatmap) {
+        previewRouterX = x;
+        previewRouterZ = z;
+        previewRouterLabel = label == null ? "" : label;
+        if (predictedHeatmap != null) {
+            aiHeatmap = predictedHeatmap;
+            showAiHeatmap = true;
+        }
+        drawScene();
+        if (changed != null) changed.run();
+    }
+
+    public void setCallouts(List<SpatialCallout> list) {
+        callouts.clear();
+        if (list != null) callouts.addAll(list);
+        drawScene();
+        if (changed != null) changed.run();
+    }
+
+    public void clearAiOverlays() {
+        previewRouterX = Float.NaN;
+        previewRouterZ = Float.NaN;
+        previewRouterLabel = "";
+        coachTargetX = Float.NaN;
+        coachTargetZ = Float.NaN;
+        coachTargetLabel = "";
+        callouts.clear();
+        showAiHeatmap = false;
+        aiHeatmap = null;
+        drawScene();
+        if (changed != null) changed.run();
+    }
+
+    public void drawScene() {
         if (getWidth() < 1 || getHeight() < 1) return;
         poses =
                 real
                         ? null
                         : new Motion.Pose[] {
-                            Motion.at(0, seconds), Motion.at(1, seconds), Motion.at(2, seconds)
+                            actorPose(0, seconds), actorPose(1, seconds), actorPose(2, seconds)
                         };
         float x = cx, z = cz;
-        if (active != -1 && !real) {
+        if (active != -1 && !real && poses != null) {
             x = poses[active].x;
             z = poses[active].z;
         }
@@ -269,21 +401,87 @@ final class Stage extends FrameLayout {
             c.drawText(name, x, l - (p.ascent() + p.descent()) * .5f, p);
         }
 
+        private void drawBitmapOverlay(Canvas c, Bitmap bmp) {
+            if (bmp == null) return;
+            float[] src = {0, 0, 110, 0, 0, 80},
+                    dest =
+                            {
+                                cam.px(0, 0),
+                                cam.py(0, 0, 0),
+                                cam.px(11, 0),
+                                cam.py(11, 0, 0),
+                                cam.px(0, 8),
+                                cam.py(0, 0, 8)
+                            };
+            transform.setPolyToPoly(src, 0, dest, 0, 3);
+            p.setColor(Color.WHITE);
+            p.setAlpha(255);
+            c.drawBitmap(bmp, transform, p);
+        }
+
+        private void drawWaveRings(Canvas c, float wx, float wz, float h, int rgb, float phase) {
+            float x = cam.px(wx, wz), y = cam.py(wx, h, wz);
+            p.setStyle(Paint.Style.STROKE);
+            for (int i = 0; i < 3; i++) {
+                float u = (phase + i / 3f) % 1f, r = (.09f + 2.25f * u) * cam.scale;
+                p.setColor(rgb);
+                p.setAlpha((int) (140 * (1 - u)));
+                p.setStrokeWidth(1.4f * unit);
+                c.drawOval(x - r, y - r * cam.sp, x + r, y + r * cam.sp, p);
+            }
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(rgb);
+            p.setAlpha(255);
+            c.drawCircle(x, y, 3.5f * unit, p);
+        }
+
+        private void drawAiMarkers(Canvas c) {
+            if (Float.isFinite(coachTargetX) && Float.isFinite(coachTargetZ)) {
+                float x = cam.px(coachTargetX, coachTargetZ),
+                        y = cam.py(coachTargetX, .06f, coachTargetZ);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(2.4f * unit);
+                p.setColor(0xFFD97706);
+                c.drawCircle(x, y, 13 * unit, p);
+                p.setStrokeWidth(1.5f * unit);
+                c.drawCircle(x, y, 7 * unit, p);
+                tag(
+                        c,
+                        coachTargetLabel.isEmpty() ? "建议采样点" : coachTargetLabel,
+                        x,
+                        y - 14 * unit,
+                        0xFFD97706,
+                        true);
+            }
+            if (Float.isFinite(previewRouterX) && Float.isFinite(previewRouterZ)) {
+                drawWaveRings(c, previewRouterX, previewRouterZ, .35f, 0xFF4F46E5, .25f);
+                float x = cam.px(previewRouterX, previewRouterZ),
+                        y = cam.py(previewRouterX, .45f, previewRouterZ);
+                tag(
+                        c,
+                        previewRouterLabel.isEmpty() ? "建议路由位" : previewRouterLabel,
+                        x,
+                        y - 12 * unit,
+                        0xFF4F46E5,
+                        true);
+            }
+            for (SpatialCallout co : callouts) {
+                float x = cam.px(co.x, co.z), y = cam.py(co.x, .24f, co.z);
+                tag(c, co.label, x, y, co.color, true);
+            }
+        }
+
         private void samples(Canvas c) {
-            if (data.texture != null) {
-                float[] src = {0, 0, 110, 0, 0, 80},
-                        dest =
-                                {
-                                    cam.px(0, 0),
-                                    cam.py(0, 0, 0),
-                                    cam.px(11, 0),
-                                    cam.py(11, 0, 0),
-                                    cam.px(0, 8),
-                                    cam.py(0, 0, 8)
-                                };
-                transform.setPolyToPoly(src, 0, dest, 0, 3);
-                p.setColor(Color.WHITE);
-                c.drawBitmap(data.texture, transform, p);
+            Bitmap activeMap = showAiHeatmap && aiHeatmap != null ? aiHeatmap : data.texture;
+            drawBitmapOverlay(c, activeMap);
+            if (plan.hasRouter()) {
+                drawWaveRings(
+                        c,
+                        plan.routerX(),
+                        plan.routerZ(),
+                        plan.custom() ? .24f : .73f,
+                        0xFF008567,
+                        .2f);
             }
             for (int i = 0; i < 4; i++) {
                 float[] q = plan.center(i);
@@ -323,6 +521,7 @@ final class Stage extends FrameLayout {
                             0xFF3456BC,
                             false);
             }
+            drawAiMarkers(c);
         }
 
         @Override
@@ -332,27 +531,25 @@ final class Stage extends FrameLayout {
                 samples(c);
                 return;
             }
-            if (waves) {
-                float x = cam.px(Apartment.TX, Apartment.TZ),
-                        y = cam.py(Apartment.TX, .73f, Apartment.TZ);
-                p.setStyle(Paint.Style.STROKE);
-                for (int i = 0; i < 3; i++) {
-                    float u = (seconds / 4 + i / 3f) % 1f, r = (.09f + 2.25f * u) * cam.scale;
-                    p.setColor(0xFF008567);
-                    p.setAlpha((int) (140 * (1 - u)));
-                    p.setStrokeWidth(1.4f * unit);
-                    c.drawOval(x - r, y - r * cam.sp, x + r, y + r * cam.sp, p);
-                }
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(0xFF077C66);
-                c.drawCircle(x, y, 3.5f * unit, p);
+            if (customScenario != null && customScenario.showHeatmap() && data != null) {
+                Bitmap activeMap = showAiHeatmap && aiHeatmap != null ? aiHeatmap : data.texture;
+                drawBitmapOverlay(c, activeMap);
+            }
+            if (waves && plan.hasRouter()) {
+                drawWaveRings(
+                        c,
+                        plan.routerX(),
+                        plan.routerZ(),
+                        plan.custom() ? .24f : .73f,
+                        0xFF008567,
+                        seconds / 4f);
             }
             if (trails) {
                 p.setStyle(Paint.Style.FILL);
                 for (int i = 0; i < 3; i++) {
                     p.setColor(COLORS[i]);
                     for (int j = 1; j <= 20; j++) {
-                        Motion.Pose q = Motion.at(i, seconds - j * .22f);
+                        Motion.Pose q = actorPose(i, seconds - j * .22f);
                         if (!q.moving) continue;
                         p.setAlpha(230 - 10 * j);
                         c.drawCircle(
@@ -365,35 +562,40 @@ final class Stage extends FrameLayout {
             }
             if (room != -1) {
                 float[] q = plan.center(room);
-                tag(
-                        c,
-                        plan.roomName(room),
-                        cam.px(q[0], q[1]),
-                        cam.py(q[0], .32f, q[1]),
-                        0xDA173435,
-                        false);
-            }
-            for (int i = 0; i < 3; i++) {
-                Motion.Pose q = poses[i];
-                float x = cam.px(q.x, q.z), y = cam.py(q.x, i == 2 ? .7f : 1.72f, q.z);
-                if (i != active && active != -1) continue;
-                float yy = y;
-                if (active == -1) {
-                    for (int pass = 0; pass < i; pass++)
-                        for (int k = 0; k < i; k++)
-                            if (Math.abs(anchorsX[k] - x) < 41 * unit
-                                    && Math.abs(anchorsY[k] - yy) < 24 * unit)
-                                yy = anchorsY[k] - 25 * unit;
+                if (q != null) {
+                    tag(
+                            c,
+                            plan.roomName(room),
+                            cam.px(q[0], q[1]),
+                            cam.py(q[0], .32f, q[1]),
+                            0xDA173435,
+                            false);
                 }
-                anchorsX[i] = x;
-                anchorsY[i] = yy;
-                if (yy < y) {
-                    p.setColor(COLORS[i]);
-                    p.setStrokeWidth(1.1f * unit);
-                    c.drawLine(x, yy - unit, x, y, p);
-                }
-                tag(c, NAMES[i], x, yy, COLORS[i], true);
             }
+            if (poses != null) {
+                for (int i = 0; i < 3; i++) {
+                    Motion.Pose q = poses[i];
+                    float x = cam.px(q.x, q.z), y = cam.py(q.x, i == 2 ? .7f : 1.72f, q.z);
+                    if (i != active && active != -1) continue;
+                    float yy = y;
+                    if (active == -1) {
+                        for (int pass = 0; pass < i; pass++)
+                            for (int k = 0; k < i; k++)
+                                if (Math.abs(anchorsX[k] - x) < 41 * unit
+                                        && Math.abs(anchorsY[k] - yy) < 24 * unit)
+                                    yy = anchorsY[k] - 25 * unit;
+                    }
+                    anchorsX[i] = x;
+                    anchorsY[i] = yy;
+                    if (yy < y) {
+                        p.setColor(COLORS[i]);
+                        p.setStrokeWidth(1.1f * unit);
+                        c.drawLine(x, yy - unit, x, y, p);
+                    }
+                    tag(c, actorName(i), x, yy, COLORS[i], true);
+                }
+            }
+            if (customScenario != null) drawAiMarkers(c);
         }
     }
 }
